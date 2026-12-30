@@ -1,7 +1,7 @@
 #!/bin/bash
 # backup-uloz: siteleri ve veritabanlarini her gece sifreleyip uloz.to'ya yedekler.
 # Gonderim dogrulaninca sunucudaki kopya silinir. Kullanim: backup-uloz yardim
-SURUM=1.1.0
+SURUM=1.1.1
 set -u -o pipefail; umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ETC=${BU_ETC:-/etc/backup-uloz}; VAR=${BU_VAR:-/var/lib/backup-uloz}; CIK=${BU_CIK:-/var/backups/backup-uloz}; LOG=${BU_LOG:-/var/log/backup-uloz.log}
@@ -211,16 +211,26 @@ aktar(){
   echo "== Kurulum parolası =="; echo "Parola yöneticinize kaydedin. Depoya veya sohbete yazmayın:"; echo; echo "$p"; echo
 }
 O=()
+# bazi terminaller yapistirilan metnin basina ve sonuna isaret ekler (ESC[200~ ... ESC[201~)
+yapis_temiz(){ local x=${1//$'\e[200~'/}; printf %s "${x//$'\e[201~'/}"; }
+satir_saglam(){ # yarim kopyalanmis satiri parola sormadan yakalar
+  local n; [[ $1 == U2FsdGVkX1* && $1 =~ ^[A-Za-z0-9+/]+=*$ ]] || return 1
+  n=$(printf %s "$1" | openssl base64 -d -A 2>/dev/null | wc -c); (( n > 100 && n % 16 == 0 && ${#1} == (n+2)/3*4 ))
+}
 ortak_ac(){ # O dizisine acar; ortak ayar yoksa veya bos gecilirse 1 dondurur
   local k="" p
-  if [[ -n ${BU_ORTAK:-} && -s $BU_ORTAK ]]; then k=$(tr -d '[:space:]' <"$BU_ORTAK"); echo "Depoda ortak ayar bulundu."
-  else read -rp "Ortak ayar satırınız varsa yapıştırın (yoksa Enter): " k; k=${k//[[:space:]]/}; fi
-  [[ -n $k ]] || return 1
+  openssl enc -help 2>&1 | grep -q pbkdf2 || { echo "Bu sunucunun OpenSSL sürümü ortak ayarı açamayacak kadar eski, bilgileri elle girin."; return 1; }
+  if [[ -n ${BU_ORTAK:-} && -s $BU_ORTAK ]]; then k=$(tr -d '[:space:]' <"$BU_ORTAK"); echo "Depoda ortak ayar bulundu."; fi
+  while [[ -z $k ]]; do
+    read -rp "Ortak ayar satırınız varsa yapıştırın (yoksa Enter): " k || return 1; k=$(yapis_temiz "$k"); k=${k//[^A-Za-z0-9+\/=]/}; [[ -n $k ]] || return 1
+    satir_saglam "$k" || { echo "Satır eksik veya hatalı (${#k} karakter geldi). U2FsdGVkX1 ile başlayan satırın tamamını kopyalayın."; k=""; }
+  done
   while :; do
-    read -rsp "Kurulum parolası (bilgileri elle girmek için boş bırakın): " p; echo; p=${p//[[:space:]]/}; [[ -n $p ]] || return 1
+    read -rsp "Kurulum parolası (bilgileri elle girmek için boş bırakın): " p || return 1; echo; p=$(yapis_temiz "$p"); p=${p//[^A-Za-z0-9]/}; [[ -n $p ]] || return 1
+    if [[ ! $p =~ ^[0-9a-f]{32}$ ]]; then echo "Kurulum parolası 32 karakterdir ve yalnızca 0-9, a-f içerir; ${#p} karakter geldi. 'backup-uloz aktar' çıktısının en altındaki satırdır."; continue; fi
     mapfile -t O < <(openssl enc -d -aes-256-cbc -pbkdf2 -iter 300000 -base64 -A -pass fd:3 3<<<"$p" <<<"$k" 2>/dev/null | tr -d '\0')
     [[ ${O[0]:-} == "$O_ISARET" && ${#O[@]} -eq 8 ]] && { echo "Bilgiler alındı."; return 0; }
-    O=(); echo "Kurulum parolası yanlış."
+    O=(); echo "Parola bu ortak ayar satırına ait değil. 'aktar' her çalıştığında yeni bir çift üretir; satır ve parola aynı çıktıdan olmalı."
   done
 }
 
