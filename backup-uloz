@@ -1,7 +1,7 @@
 #!/bin/bash
 # backup-uloz: siteleri ve veritabanlarini her gece sifreleyip uloz.to'ya yedekler.
 # Gonderim dogrulaninca sunucudaki kopya silinir. Kullanim: backup-uloz yardim
-SURUM=1.1.1
+SURUM=1.2.0
 set -u -o pipefail; umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ETC=${BU_ETC:-/etc/backup-uloz}; VAR=${BU_VAR:-/var/lib/backup-uloz}; CIK=${BU_CIK:-/var/backups/backup-uloz}; LOG=${BU_LOG:-/var/log/backup-uloz.log}
@@ -235,14 +235,22 @@ ortak_ac(){ # O dizisine acar; ortak ayar yoksa veya bos gecilirse 1 dondurur
 }
 
 # ---------- ayar ----------
+# uloz.to klasor kodu mu, yoksa klasor adi mi? Kod: adresin son parcasi (12 karakter, buyuk+kucuk harf+rakam) ya da kod:XXXX
+kod_mu(){ [[ $1 == kod:* ]] || [[ $1 =~ ^[A-Za-z0-9]{12}$ && $1 == *[[:upper:]]* && $1 == *[[:lower:]]* && $1 == *[0-9]* ]]; }
 uloz_ayar(){
-  local u p a s k1 k2 c1="" c2="" yeni=0 t e d ortak=0
+  local u p a s k1 k2 c1="" c2="" yeni=0 t e d ortak=0 simdiki="" uzak="uloz:" var=0
   echo; echo "== uloz.to =="; echo "Parola ve anahtarlar yazarken görünmez, yalnızca bu sunucuda saklanır."
   if [[ ! -s $ETC/rclone.conf ]]; then if (( ${#O[@]} )) || ortak_ac; then ortak=1; fi; fi
   if (( ortak )); then u=${O[1]}; p=${O[2]}; a=${O[3]}
   else read -rp "E-posta: " u; read -rsp "Parola: " p; echo; read -rsp "auth_token (yoksa boş bırakıp Enter): " a; echo; [[ -z $p ]] || p=$(printf %s "$p" | "$RCLONE" obscure -); fi
-  read -rp "Bu sunucuya ait klasörün kodu veya adresi: " s; s=${s%/}; s=${s##*/}
-  [[ -n $u && -n $p && $s =~ ^[A-Za-z0-9]{6,40}$ ]] || { echo "Eksik bilgi veya klasör kodu yanlış."; return 1; }
+  [[ -n $u && -n $p ]] || { echo "E-posta veya parola eksik."; return 1; }
+  if [[ -s $ETC/rclone.conf ]]; then simdiki=$(conf_oku uloz root_folder_slug); if [[ -n $simdiki ]]; then simdiki=kod:$simdiki; else simdiki=$(conf_oku sifreli remote); simdiki=${simdiki#uloz:}; fi; fi
+  e=${simdiki:-$(temiz_ad "${ETIKET// /-}")}
+  echo "Bu sunucunun yedekleri uloz.to'da kendi klasörüne konur. Klasör yoksa oluşturulur."
+  read -rp "uloz.to klasör adı veya kodu [$e]: " s; s=${s:-$e}; s=${s%/}; [[ $s == *://*/* ]] && s=kod:${s##*/}
+  if kod_mu "$s"; then s=${s#kod:}; [[ $s =~ ^[A-Za-z0-9]{6,40}$ ]] || { echo "Klasör kodu yanlış."; return 1; }; s=kod:$s
+  elif [[ $s =~ ^[A-Za-z0-9][A-Za-z0-9._-]{1,59}$ ]]; then uzak="uloz:$s"
+  else echo "Klasör adında yalnızca harf (Türkçe karakter olmadan), rakam, nokta, tire ve alt çizgi olabilir."; return 1; fi
   if (( ortak )); then k1=${O[4]}; k2=${O[5]}
   elif [[ -s $ETC/rclone.conf ]]; then echo "Var olan şifreleme anahtarı korunuyor."
     k1=$(conf_oku sifreli password); k2=$(conf_oku sifreli password2)
@@ -256,18 +264,20 @@ uloz_ayar(){
   t=$(mktemp "$ETC/.yeni.XXXXXX")
   { echo "[uloz]"; echo "username = $u"; echo "password = $p"; [[ -n $a ]] && echo "app_token = $a"
     if [[ -n ${BU_DENEME_KLASORU:-} ]]; then echo "type = alias"; echo "remote = $BU_DENEME_KLASORU"   # yalnizca deneme icin
-    else echo "type = ulozto"; echo "root_folder_slug = $s"; fi
-    echo; echo "[sifreli]"; echo "type = crypt"; echo "remote = uloz:"; echo "password = $k1"; echo "password2 = $k2"; } >"$t"
+    else echo "type = ulozto"; [[ $s == kod:* ]] && echo "root_folder_slug = ${s#kod:}"; fi
+    echo; echo "[sifreli]"; echo "type = crypt"; echo "remote = $uzak"; echo "password = $k1"; echo "password2 = $k2"; } >"$t"
   echo "Bağlantı deneniyor..."
+  [[ $s != kod:* ]] && "$RCLONE" --config "$t" --retries 1 --contimeout 20s --timeout 60s lsf "$uzak" >/dev/null 2>&1 && var=1
   d=$(mktemp); echo deneme >"$d"
   if ! e=$("$RCLONE" --config "$t" --retries 1 --contimeout 20s --timeout 60s copyto "$d" sifreli:baglanti-deneme.txt 2>&1); then rm -f "$t" "$d"; echo "uloz.to kabul etmedi: $(tail -1 <<<"$e" | cut -c1-200)"; return 1; fi
   rm -f "$d"; "$RCLONE" --config "$t" deletefile sifreli:baglanti-deneme.txt >/dev/null 2>&1
   e=$("$RCLONE" --config "$t" lsf --dirs-only sifreli: 2>/dev/null | tr -d / | head -5 | tr '\n' ' ')
-  if [[ -n $e && ! -s $ETC/rclone.conf ]]; then
+  if [[ -n $e && $s != "$simdiki" ]]; then
     echo "DİKKAT: bu klasörde zaten yedek var: $e"; echo "İki sunucu aynı klasörü kullanırsa birbirinin eski yedeklerini silebilir."
     evet "Bu klasör yine de kullanılsın mı?" || { rm -f "$t"; return 1; }
   fi
   mv "$t" "$ETC/rclone.conf"; echo "uloz.to bağlantısı tamam."
+  if [[ $s != kod:* ]]; then if (( var )); then echo "uloz.to'daki '$s' klasörü kullanılacak."; else echo "uloz.to'da '$s' klasörü oluşturuldu."; fi; fi
   if (( ortak )) && [[ -n ${O[6]} && -n ${O[7]} ]]; then
     TOKEN=${O[6]}; CHAT=${O[7]}; printf 'TOKEN=%q\nCHAT=%q\n' "$TOKEN" "$CHAT" >"$ETC/telegram.conf"
     if mesaj "✅ Yedek bildirimleri kuruldu."; then echo "Telegram ayarlandı, deneme mesajı gönderildi."; else echo "Telegram mesajı gönderilemedi. Denemek için: backup-uloz deneme"; fi

@@ -18,7 +18,7 @@ Kurulum şunları sorar:
 
 - Bildirimlerde görünecek sunucu adı
 - Varsa ortak ayar satırı ve kurulum parolası (aşağıda). Yoksa uloz.to hesabı ve iki şifreleme anahtarı.
-- Bu sunucuya ait uloz.to klasörünün kodu. **Her sunucuya ayrı klasör açın.**
+- uloz.to klasör adı veya kodu. Enter derseniz sunucunun adı kullanılır, klasör yoksa oluşturulur. **Her sunucuya ayrı ad verin.** Var olan bir klasörün adresini de yapıştırabilirsiniz.
 - İsterseniz Telegram bot anahtarı
 - Yedek saati
 
@@ -32,7 +32,7 @@ Bu bilgiler yalnızca sunucuda, `/etc/backup-uloz` içinde durur.
 backup-uloz aktar
 ```
 
-Şifreli bir **ortak ayar** satırı ve bir **kurulum parolası** yazar. İkisini parola yöneticinizde saklayın, herkese açık bir yere koymayın. Sonraki sunucularda bu ikisini girince uloz.to hesabı, şifreleme anahtarları ve Telegram kendiliğinden ayarlanır; yalnızca klasör kodu sorulur.
+Şifreli bir **ortak ayar** satırı ve bir **kurulum parolası** yazar. İkisini parola yöneticinizde saklayın, herkese açık bir yere koymayın. Sonraki sunucularda bu ikisini girince uloz.to hesabı, şifreleme anahtarları ve Telegram kendiliğinden ayarlanır; yalnızca klasör adı sorulur.
 
 uloz.to parolanızı değiştirirseniz her sunucuda `backup-uloz ayarla` ile yenileyin, sonra yeni ortak ayar üretin.
 
