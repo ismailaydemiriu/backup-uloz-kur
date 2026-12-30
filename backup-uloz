@@ -1,0 +1,343 @@
+#!/bin/bash
+# backup-uloz: siteleri ve veritabanlarini her gece sifreleyip uloz.to'ya yedekler.
+# Gonderim dogrulaninca sunucudaki kopya silinir. Kullanim: backup-uloz yardim
+SURUM=1.1.0
+set -u -o pipefail; umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ETC=${BU_ETC:-/etc/backup-uloz}; VAR=${BU_VAR:-/var/lib/backup-uloz}; CIK=${BU_CIK:-/var/backups/backup-uloz}; LOG=${BU_LOG:-/var/log/backup-uloz.log}
+CRON=/etc/cron.d/backup-uloz; KILIT=/run/backup-uloz.lock
+RCLONE=/usr/local/lib/backup-uloz/rclone; [[ -x $RCLONE ]] || RCLONE=rclone
+
+# Varsayilanlar; /etc/backup-uloz/ayar.conf bunlari degistirir
+ETIKET=$(hostname); SITELER=(auto); HARIC_SITELER=(); VERITABANLARI=(auto); HARIC_VERITABANLARI=(); HARIC=()
+EN_AZ_GB=5; SAKLA=7; UYARI=80
+TOKEN=""; CHAT=""
+
+say(){ echo "$(date '+%F %T') $*" >>"$LOG"; if [[ -t 1 ]]; then echo "$*"; fi; }
+hata(){ say "HATA: $*"; echo "$*" >>"$VAR/uyari.txt"; echo "$*" >>"$VAR/son.hata"; }
+dur(){ echo "$*" >&2; exit 1; }
+bos_kb(){ df -Pk "$CIK" | awk 'NR==2{print $4}'; }
+RC(){ "$RCLONE" --config "$ETC/rclone.conf" --retries 3 --low-level-retries 5 "$@"; }
+evet(){ local c; read -rp "$1 (e/h) " c; [[ $c == [eE]* ]]; }
+iceriyor(){ local a=$1 x; shift; for x in "$@"; do [[ $x == "$a" ]] && return 0; done; return 1; }
+temiz_ad(){ local t=${1//[^A-Za-z0-9._-]/_}; [[ $t == "$1" ]] || t+="_$(printf %s "$1" | cksum | cut -d' ' -f1)"; echo "$t"; }
+
+# ---------- neler yedeklenecek ----------
+oto_siteler(){
+  shopt -s nullglob; local p
+  for p in /home/*.*/ /home/*/public_html/ /home/*/web/*/ /home/*/domains/*/ /var/www/vhosts/*/ /www/wwwroot/*/ /var/www/*/; do
+    p=${p%/}; [[ -L $p ]] && continue
+    case $p in /var/www/vhosts|/var/www/vhosts/system|/var/www/vhosts/default|/var/www/vhosts/chroot|/www/wwwroot/default) continue ;; esac
+    # yalnizca karsilama sayfasi olan /var/www/html atlanir
+    [[ $p == /var/www/html && -z $(find "$p" -mindepth 1 ! -name 'index*.html' -print -quit) ]] && continue
+    [[ -n $(ls -A "$p" 2>/dev/null) ]] && echo "$p"
+  done
+  shopt -u nullglob
+}
+# cikti: ad<TAB>yol  (bir yol baska bir yolun icindeyse yalnizca ustteki alinir)
+siteler(){
+  local s p u n gorulen=" " yollar=()
+  for s in "${SITELER[@]}"; do
+    if [[ $s == auto ]]; then while IFS= read -r p; do yollar+=("$p"); done < <(oto_siteler); else s=${s%/}; yollar+=("$(readlink -f -- "$s" || echo "$s")"); fi  # kisayolun kendisi degil hedefi yedeklenir
+  done
+  (( ${#yollar[@]} )) || return 0
+  while IFS= read -r p; do
+    iceriyor "$p" "${HARIC_SITELER[@]}" && continue
+    for u in "${yollar[@]}"; do [[ $p == "$u"/* ]] && ! iceriyor "$u" "${HARIC_SITELER[@]}" && continue 2; done
+    n=${p##*/}; [[ $n == public_html || $n == html ]] && n=$(basename "$(dirname "$p")")
+    n=$(temiz_ad "$n"); [[ $gorulen == *" $n "* ]] && n=$(temiz_ad "${p#/}")
+    gorulen+="$n "; printf '%s\t%s\n' "$n" "$p"
+  done < <(printf '%s\n' "${yollar[@]}" | sort -u)
+}
+MY=(); DUMP=""
+mysql_bul(){
+  local c d o; c=$(command -v mariadb || command -v mysql) || return 1; d=$(command -v mariadb-dump || command -v mysqldump) || return 1
+  for o in "$ETC/my.cnf" "" /etc/mysql/debian.cnf; do
+    [[ -n $o && ! -s $o ]] && continue
+    MY=(); [[ -n $o ]] && MY=("--defaults-extra-file=$o")
+    DB_ISTEMCI=$c; DUMP=$d
+    timeout 20 "$c" "${MY[@]}" -N -e 'select 1' </dev/null >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+veritabanlari(){
+  local v x
+  for v in "${VERITABANLARI[@]}"; do
+    if [[ $v == auto ]]; then x=$("$DB_ISTEMCI" "${MY[@]}" -N -e 'show databases') || return 1; grep -vxE 'mysql|sys|information_schema|performance_schema' <<<"$x"
+    else echo "$v"; fi
+  done | sort -u | while IFS= read -r x; do [[ -z $x ]] || iceriyor "$x" "${HARIC_VERITABANLARI[@]}" || echo "$x"; done
+}
+
+# ---------- gonderme ----------
+OK=0; MB=0; ERR=0
+yolla(){ # <arsiv>; uzakta boyutu ayni cikmadan yerel kopya silinmez
+  local f=$1 b=${1##*/} d n p x; d=$(basename "$(dirname "$f")"); n=$(stat -c %s "$f")
+  if ! (cd "$(dirname "$f")" && sha256sum -c --status "$b.sha256"); then ERR=$((ERR+1)); hata "$d/$b bozuk, gönderilmedi"; return 1; fi
+  if RC copyto "$f" "sifreli:$d/$b" >>"$LOG" 2>&1 && RC copyto "$f.sha256" "sifreli:$d/$b.sha256" >>"$LOG" 2>&1 && [[ $(RC lsl "sifreli:$d/$b" 2>/dev/null | awk 'NR==1{print $1}') == "$n" ]]; then
+    rm -f "$f" "$f.sha256"; OK=$((OK+1)); MB=$((MB+(n+524288)/1048576)); say "gönderildi: $d/$b ($((n/1048576)) MB)"
+  else ERR=$((ERR+1)); hata "$d/$b uloz.to'ya gönderilemedi, sunucuda bekliyor"; return 1; fi
+  p=$(sed -E 's/[0-9]{8}-[0-9]{6}\.tar\.gz$//' <<<"$b")
+  RC lsf --files-only "sifreli:$d/" 2>/dev/null | grep -E '[0-9]{8}-[0-9]{6}\.tar\.gz$' | awk -v p="$p" 'index($0,p)==1 && substr($0,length(p)+1) ~ /^[0-9]+-[0-9]+\.tar\.gz$/' | sort -r | tail -n +$((SAKLA+1)) |
+    while IFS= read -r x; do RC deletefile "sifreli:$d/$x" >>"$LOG" 2>&1 </dev/null; RC deletefile "sifreli:$d/$x.sha256" >/dev/null 2>&1 </dev/null; done
+  return 0
+}
+paketle(){ # <klasor> <ad>; W/p icindekileri arsivler ve yollar
+  local o="$CIK/$1" n; n="$2-$(date +%Y%m%d-%H%M%S).tar.gz"; mkdir -p "$o"
+  if tar -C "$W/p" --remove-files -cf "$W/$n" . 2>>"$LOG" && (cd "$W" && sha256sum "$n" >"$n.sha256"); then
+    # gonderilememis eski kopya varsa yenisi onun yerine gecer
+    find "$o" -maxdepth 1 -type f -regextype posix-extended -regex ".*/$(sed 's/[.]/\\./g' <<<"$2")-[0-9]{8}-[0-9]{6}\.tar\.gz(\.sha256)?" -delete
+    mv "$W/$n.sha256" "$W/$n" "$o/" && yolla "$o/$n"
+  else ERR=$((ERR+1)); hata "$2: arşiv oluşturulamadı"; fi
+}
+yeni_is(){ # her arsivden once: bos yer yeterli mi, gecici klasor temiz mi
+  rm -rf "$W"; W=$(mktemp -d "$CIK/.is.XXXXXX"); mkdir "$W/p"
+  local b; b=$(bos_kb); if (( b < EN_AZ_GB*1048576 )); then ERR=$((ERR+1)); hata "DURDURULDU: boş yer $((b/1048576)) GB, en az $EN_AZ_GB GB gerekli"; return 1; fi
+  # iki kopya kisa sure yan yana durur; tek dosya bu siniri asarsa yazma durur, disk dolmaz
+  SINIR=$(( (b - EN_AZ_GB*1048576)/2 + 1024 ))
+}
+durum_yaz(){ printf '%s\n' "baslangic=$BAS" "bitis=${1:-0}" "ok=$OK" "mb=$MB" "err=$ERR" "onceki=$ONCEKI" >"$VAR/durum.yeni"; mv "$VAR/durum.yeni" "$VAR/durum"; }
+durum_oku(){ awk -F= -v k="$1" '$1==k{print $2+0; f=1} END{if(!f) print 0}' "$VAR/durum" 2>/dev/null || echo 0; }
+
+simdi(){
+  [[ -s $ETC/rclone.conf ]] || dur "Önce ayar yapın: backup-uloz ayarla"
+  exec 9>"$KILIT"; flock -n 9 || { hata "ATLANDI: önceki yedek hâlâ sürüyor"; return 1; }
+  mkdir -p "$CIK"; find "$CIK" -maxdepth 1 -name '.is.*' -exec rm -rf {} +
+  BAS=$(date +%s); ONCEKI=$(durum_oku ok); (( ONCEKI )) || ONCEKI=$(durum_oku onceki); : >"$VAR/son.hata"; durum_yaz
+  W=$(mktemp -d "$CIK/.is.XXXXXX"); trap 'rm -rf "$W"' EXIT; trap 'exit 130' INT TERM
+  say "başladı: boş yer $(( $(bos_kb)/1048576 )) GB"
+  local ad yol db rc h ex=() durdu=0 liste
+  for h in "${HARIC[@]}"; do ex+=("--exclude=$h"); done
+
+  liste=$(siteler)
+  while IFS=$'\t' read -r ad yol <&3; do
+    [[ -n $ad ]] || continue
+    if [[ ! -d $yol ]]; then ERR=$((ERR+1)); hata "$yol bulunamadı"; continue; fi
+    yeni_is || { durdu=1; break; }
+    ( ulimit -f "$SINIR"; tar -C / -czf "$W/p/files.tar.gz" --warning=no-file-changed --warning=no-file-removed --warning=no-file-ignored "${ex[@]}" -- "${yol#/}" 2>>"$LOG" ); rc=$?
+    if (( rc > 1 )); then ERR=$((ERR+1)); hata "$ad: dosyalar arşivlenemedi (boş yer yetmemiş olabilir)"; continue; fi
+    paketle "$ad" "$ad"
+  done 3<<<"$liste"
+
+  if (( ! durdu && ${#VERITABANLARI[@]} )); then
+    if mysql_bul && liste=$(veritabanlari); then
+      while IFS= read -r db <&3; do
+        [[ -n $db ]] || continue
+        yeni_is || { durdu=1; break; }
+        ad=$(temiz_ad "$db")
+        if ( ulimit -f "$SINIR"; "$DUMP" "${MY[@]}" --single-transaction --quick --routines --events --triggers -- "$db" 2>>"$LOG" | gzip >"$W/p/$ad.sql.gz" ) && zcat "$W/p/$ad.sql.gz" | tail -n1 | grep -q 'Dump completed'; then paketle ek-veritabanlari "$ad"
+        else ERR=$((ERR+1)); hata "$db: veritabanı yedeği alınamadı"; fi
+      done 3<<<"$liste"
+    else ERR=$((ERR+1)); hata "MySQL/MariaDB okunamadı, veritabanları yedeklenmedi"; fi
+  fi
+
+  if (( ! durdu )) && yeni_is; then
+    local ay=() ; for h in etc var/spool/cron usr/local/lsws/conf; do [[ -d /$h ]] && ay+=("$h"); done
+    { dpkg -l || rpm -qa; } >"$W/p/paketler.txt" 2>/dev/null
+    tar -C / -czf "$W/p/ayarlar.tar.gz" --warning=no-file-changed --exclude='etc/backup-uloz' "${ay[@]}" 2>>"$LOG"; rc=$?
+    if (( rc > 1 )); then ERR=$((ERR+1)); hata "sunucu ayarları arşivlenemedi"; else paketle sunucu-ayarlari sunucu-ayarlari; fi
+  fi
+
+  # onceki gecelerden gonderilemeden kalanlar (bu gece yenisi alinmayanlar)
+  while IFS= read -r -d '' h; do [[ $(stat -c %Y "$h") -lt $BAS ]] && yolla "$h"; done < <(find "$CIK" -mindepth 2 -maxdepth 2 -type f -name '*.tar.gz' -print0)
+  durum_yaz "$(date +%s)"; say "bitti: $OK dosya, $MB MB gönderildi, hatalı $ERR"
+  (( ERR == 0 ))
+}
+
+# ---------- Telegram ----------
+# anahtar islem listesinde gorunmesin diye curl'e stdin'den verilir
+tg(){ local m=$1; shift; printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$TOKEN" "$m" | curl -sS -m 15 -K - "$@"; }
+mesaj(){
+  if [[ -n ${BU_KURU:-} ]]; then echo "MESAJ: [$ETIKET] $1"; return 0; fi
+  [[ -n $TOKEN && -n $CHAT ]] || return 1
+  tg sendMessage --data-urlencode "chat_id=$CHAT" --data-urlencode "text=[$ETIKET] $1" 2>/dev/null | grep -q '"ok":true'
+}
+kural(){ # <ad> <1 kotu> <kotu mesaj> <duzeldi mesaji>; ayni uyari 6 saatte bir
+  local f="$VAR/uyari-$1" s n; n=$(date +%s)
+  if (( $2 )); then s=$(cat "$f" 2>/dev/null || echo 0); if (( n - s >= 21600 )); then mesaj "$3" && echo "$n" >"$f"; fi
+  elif [[ -e $f ]]; then mesaj "$4" && rm -f "$f"; fi
+}
+kontrol(){
+  [[ -n $TOKEN || -n ${BU_KURU:-} ]] || return 0
+  exec 8>/run/backup-uloz-kontrol.lock; flock -n 8 || return 0
+  local d i b k=0; d=$(df -P / | awk 'NR==2{print $5+0}'); i=$(df -Pi / | awk 'NR==2{print $5+0}'); b=$(df -Ph / | awk 'NR==2{print $4}')
+  kural disk $(( d >= UYARI )) "⚠️ Sunucu diski %$d dolu, boş yer $b." "✅ Disk normale döndü: %$d dolu, boş yer $b."
+  kural inode $(( i >= UYARI )) "⚠️ Dosya sayısı (inode) %$i dolu." "✅ Dosya sayısı normale döndü: %$i."
+  if (( ${#VERITABANLARI[@]} )); then
+    mysql_bul || { sleep 20; mysql_bul || k=1; }
+    kural db $k "🔴 Veritabanı (MySQL/MariaDB) yanıt vermiyor." "✅ Veritabanı yeniden çalışıyor."
+  fi
+  if [[ -s $VAR/uyari.txt ]]; then mesaj "⚠️ Yedek: $(head -10 "$VAR/uyari.txt")" && rm -f "$VAR/uyari.txt"; fi
+  return 0
+}
+ozet_metni(){
+  local bas bit ok mb err on kalan gb det m
+  bas=$(durum_oku baslangic); bit=$(durum_oku bitis); ok=$(durum_oku ok); mb=$(durum_oku mb); err=$(durum_oku err); on=$(durum_oku onceki)
+  kalan=$(find "$CIK" -mindepth 2 -type f -name '*.tar.gz' -not -path '*/.is.*' 2>/dev/null | wc -l)
+  gb=$(LC_ALL=C awk -v m="$mb" 'BEGIN{if(m>=1024){s=sprintf("%.1f GB",m/1024);sub(/\./,",",s);print s}else print m " MB"}')
+  det="$ok dosya, $gb uloz.to'ya gönderildi. Sunucuda kalan: $kalan."
+  if (( $(date +%s) - bas > 72000 )); then echo "⚠️ Bu gece yedek alınmadı."; return; fi
+  if (( ! bit )); then
+    if ! (exec 9>"$KILIT"; flock -n 9); then m="⏳ Yedek hâlâ sürüyor."; else m="⚠️ Yedek başladı ama tamamlanmadı."; fi
+  elif (( err || kalan )); then m="⚠️ Yedekte sorun var: $det"
+  elif (( ok < on )); then m="⚠️ Yedek eksik olabilir: $det Önceki yedekte $on dosya vardı."
+  else m="✅ Yedek tamam: $det"; fi
+  echo "$m"; [[ -s $VAR/son.hata ]] && sort -u "$VAR/son.hata" | head -5 | sed 's/^/- /'
+  return 0
+}
+ozet(){ [[ -n $TOKEN || -n ${BU_KURU:-} ]] || return 0; local m t; m=$(ozet_metni); for t in 1 2 3 4 5; do mesaj "$m" && return 0; sleep 60; done; return 1; }
+telegram(){
+  local t n s
+  read -rsp "Telegram bot anahtarı (yazarken görünmez): " t; echo
+  [[ $t =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || { echo "Anahtar biçimi yanlış."; return 1; }
+  TOKEN=$t; n=$(tg getMe | jq -r '.result.username // empty'); [[ -n $n ]] || { echo "Telegram anahtarı kabul etmedi."; return 1; }
+  read -rp "Telegram'da @$n botuna 'merhaba' yazın, sonra Enter'a basın: " _
+  s=$(tg getUpdates | jq -r '[.result[]? | .message // empty | select(.chat.type=="private")] | last | if . then "\(.chat.id) \(.chat.first_name // "")" else "" end')
+  CHAT=${s%% *}; [[ $CHAT =~ ^[0-9]+$ ]] || { echo "Mesaj bulunamadı. Bota yazıp yeniden deneyin: backup-uloz telegram"; return 1; }
+  evet "Uyarılar şu kişiye gidecek: ${s#* }. Doğru mu?" || { echo "İptal edildi."; return 1; }
+  printf 'TOKEN=%q\nCHAT=%q\n' "$TOKEN" "$CHAT" >"$ETC/telegram.conf"
+  if mesaj "✅ Yedek bildirimleri kuruldu."; then echo "Deneme mesajı gönderildi."; else echo "Mesaj gönderilemedi."; return 1; fi
+}
+
+# ---------- ortak ayar ----------
+# Hesap, sifreleme anahtarlari ve Telegram bilgisini baska sunucuya tasimak icin sifreli tek satir
+O_ISARET=backup-uloz-ortak-1
+conf_oku(){ awk -v b="[$1]" -v k="$2" '/^\[/{f=($0==b)} f && index($0,k " = ")==1{print substr($0,length(k)+4); exit}' "$ETC/rclone.conf"; }
+aktar(){
+  [[ -s $ETC/rclone.conf ]] || dur "Önce ayar yapın: backup-uloz ayarla"
+  local p k; p=$(openssl rand -hex 16)
+  k=$(printf '%s\n' "$O_ISARET" "$(conf_oku uloz username)" "$(conf_oku uloz password)" "$(conf_oku uloz app_token)" "$(conf_oku sifreli password)" "$(conf_oku sifreli password2)" "$TOKEN" "$CHAT" |
+    openssl enc -aes-256-cbc -pbkdf2 -iter 300000 -salt -base64 -A -pass fd:3 3<<<"$p") || dur "Ortak ayar oluşturulamadı."
+  echo "== Ortak ayar (şifreli) =="; echo "Depoya ortak-ayar.txt adıyla ekleyin:"; echo; echo "$k"; echo
+  echo "== Kurulum parolası =="; echo "Parola yöneticinize kaydedin. Depoya veya sohbete yazmayın:"; echo; echo "$p"; echo
+}
+O=()
+ortak_ac(){ # O dizisine acar; ortak ayar yoksa veya bos gecilirse 1 dondurur
+  local k="" p
+  if [[ -n ${BU_ORTAK:-} && -s $BU_ORTAK ]]; then k=$(tr -d '[:space:]' <"$BU_ORTAK"); echo "Depoda ortak ayar bulundu."
+  else read -rp "Ortak ayar satırınız varsa yapıştırın (yoksa Enter): " k; k=${k//[[:space:]]/}; fi
+  [[ -n $k ]] || return 1
+  while :; do
+    read -rsp "Kurulum parolası (bilgileri elle girmek için boş bırakın): " p; echo; p=${p//[[:space:]]/}; [[ -n $p ]] || return 1
+    mapfile -t O < <(openssl enc -d -aes-256-cbc -pbkdf2 -iter 300000 -base64 -A -pass fd:3 3<<<"$p" <<<"$k" 2>/dev/null | tr -d '\0')
+    [[ ${O[0]:-} == "$O_ISARET" && ${#O[@]} -eq 8 ]] && { echo "Bilgiler alındı."; return 0; }
+    O=(); echo "Kurulum parolası yanlış."
+  done
+}
+
+# ---------- ayar ----------
+uloz_ayar(){
+  local u p a s k1 k2 c1="" c2="" yeni=0 t e d ortak=0
+  echo; echo "== uloz.to =="; echo "Parola ve anahtarlar yazarken görünmez, yalnızca bu sunucuda saklanır."
+  if [[ ! -s $ETC/rclone.conf ]]; then if (( ${#O[@]} )) || ortak_ac; then ortak=1; fi; fi
+  if (( ortak )); then u=${O[1]}; p=${O[2]}; a=${O[3]}
+  else read -rp "E-posta: " u; read -rsp "Parola: " p; echo; read -rsp "auth_token (yoksa boş bırakıp Enter): " a; echo; [[ -z $p ]] || p=$(printf %s "$p" | "$RCLONE" obscure -); fi
+  read -rp "Bu sunucuya ait klasörün kodu veya adresi: " s; s=${s%/}; s=${s##*/}
+  [[ -n $u && -n $p && $s =~ ^[A-Za-z0-9]{6,40}$ ]] || { echo "Eksik bilgi veya klasör kodu yanlış."; return 1; }
+  if (( ortak )); then k1=${O[4]}; k2=${O[5]}
+  elif [[ -s $ETC/rclone.conf ]]; then echo "Var olan şifreleme anahtarı korunuyor."
+    k1=$(conf_oku sifreli password); k2=$(conf_oku sifreli password2)
+  else
+    echo "Diğer sunucularda kullandığınız iki şifreleme anahtarını girin."; echo "İlk kurulumsa ikisini de boş bırakın, yeni anahtar üretilir."
+    read -rsp "Anahtar 1: " c1; echo; read -rsp "Anahtar 2: " c2; echo; c1=${c1#1: }; c2=${c2#2: }
+    if [[ -z $c1 && -z $c2 ]]; then c1=$(openssl rand -hex 24); c2=$(openssl rand -hex 24); yeni=1
+    elif [[ ! $c1 =~ ^[0-9a-f]{48}$ || ! $c2 =~ ^[0-9a-f]{48}$ ]]; then echo "Anahtar biçimi yanlış, 48 karakter olmalı."; return 1; fi
+    k1=$(printf %s "$c1" | "$RCLONE" obscure -); k2=$(printf %s "$c2" | "$RCLONE" obscure -)
+  fi
+  t=$(mktemp "$ETC/.yeni.XXXXXX")
+  { echo "[uloz]"; echo "username = $u"; echo "password = $p"; [[ -n $a ]] && echo "app_token = $a"
+    if [[ -n ${BU_DENEME_KLASORU:-} ]]; then echo "type = alias"; echo "remote = $BU_DENEME_KLASORU"   # yalnizca deneme icin
+    else echo "type = ulozto"; echo "root_folder_slug = $s"; fi
+    echo; echo "[sifreli]"; echo "type = crypt"; echo "remote = uloz:"; echo "password = $k1"; echo "password2 = $k2"; } >"$t"
+  echo "Bağlantı deneniyor..."
+  d=$(mktemp); echo deneme >"$d"
+  if ! e=$("$RCLONE" --config "$t" --retries 1 --contimeout 20s --timeout 60s copyto "$d" sifreli:baglanti-deneme.txt 2>&1); then rm -f "$t" "$d"; echo "uloz.to kabul etmedi: $(tail -1 <<<"$e" | cut -c1-200)"; return 1; fi
+  rm -f "$d"; "$RCLONE" --config "$t" deletefile sifreli:baglanti-deneme.txt >/dev/null 2>&1
+  e=$("$RCLONE" --config "$t" lsf --dirs-only sifreli: 2>/dev/null | tr -d / | head -5 | tr '\n' ' ')
+  if [[ -n $e && ! -s $ETC/rclone.conf ]]; then
+    echo "DİKKAT: bu klasörde zaten yedek var: $e"; echo "İki sunucu aynı klasörü kullanırsa birbirinin eski yedeklerini silebilir."
+    evet "Bu klasör yine de kullanılsın mı?" || { rm -f "$t"; return 1; }
+  fi
+  mv "$t" "$ETC/rclone.conf"; echo "uloz.to bağlantısı tamam."
+  if (( ortak )) && [[ -n ${O[6]} && -n ${O[7]} ]]; then
+    TOKEN=${O[6]}; CHAT=${O[7]}; printf 'TOKEN=%q\nCHAT=%q\n' "$TOKEN" "$CHAT" >"$ETC/telegram.conf"
+    if mesaj "✅ Yedek bildirimleri kuruldu."; then echo "Telegram ayarlandı, deneme mesajı gönderildi."; else echo "Telegram mesajı gönderilemedi. Denemek için: backup-uloz deneme"; fi
+  fi
+  if (( yeni )); then echo; echo "===== ŞİFRELEME ANAHTARI: parola yöneticinize kaydedin ====="; echo "1: $c1"; echo "2: $c2"
+    echo "Bu iki satır olmadan yedekler AÇILAMAZ. Kimseye göndermeyin."; read -rp "Kaydettiyseniz Enter'a basın. " _; clear 2>/dev/null; fi
+  return 0
+}
+ayarla(){
+  local e l pw saat vt
+  mkdir -p "$ETC" "$VAR" "$CIK"
+  if [[ ! -s $ETC/ayar.conf ]]; then
+    echo "== Sunucu =="; read -rp "Bildirimlerde görünecek sunucu adı [$ETIKET]: " e; ETIKET=${e:-$ETIKET}
+    vt=auto
+    if ! command -v mysql >/dev/null && ! command -v mariadb >/dev/null; then echo "MySQL/MariaDB yok, veritabanı yedeği kapalı."; vt=""
+    elif ! mysql_bul; then
+      echo "MySQL/MariaDB'ye parolasız bağlanılamadı."; read -rsp "MySQL root parolası (veritabanı yedeği istemiyorsanız boş bırakın): " pw; echo
+      if [[ -z $pw ]]; then vt=""; else pw=${pw//\\/\\\\}; pw=${pw//\"/\\\"}; printf '[client]\nuser=root\npassword="%s"\n' "$pw" >"$ETC/my.cnf"
+        mysql_bul || { rm -f "$ETC/my.cnf"; echo "MySQL parolayı kabul etmedi."; return 1; }; fi
+    fi
+    { echo "# backup-uloz ayarları. Değişiklik bir sonraki yedekte geçerli olur."
+      printf 'ETIKET=%q\n' "$ETIKET"
+      echo; echo "# auto: siteler kendiliğinden bulunur. Başka klasör eklemek için: SITELER=(auto /opt/uygulama)"; echo "SITELER=(auto)"; echo "HARIC_SITELER=()"
+      echo; echo "# auto: bütün veritabanları. Boş bırakılırsa () veritabanı alınmaz."; echo "VERITABANLARI=($vt)"; echo "HARIC_VERITABANLARI=()"
+      echo; echo "# Arşive girmeyecek dosyalar"; echo "HARIC=('*/wp-content/cache/*' '*/lscache/*' '*/storage/framework/cache/*')"
+      echo; echo "EN_AZ_GB=$EN_AZ_GB   # boş yer bunun altındaysa yedek alınmaz"; echo "SAKLA=$SAKLA      # uloz.to'da her site için tutulacak yedek sayısı"; echo "UYARI=$UYARI     # disk/inode doluluk uyarısı (%)"; } >"$ETC/ayar.conf"
+    . "$ETC/ayar.conf"
+  fi
+  echo; echo "Yedeklenecek siteler:"; l=$(siteler | awk -F'\t' '{print "  " $1 "  (" $2 ")"}'); echo "${l:-  (hiç site bulunamadı; $ETC/ayar.conf içindeki SITELER satırına yol ekleyin)}"
+  if (( ${#VERITABANLARI[@]} )) && mysql_bul; then echo "Yedeklenecek veritabanları:"; veritabanlari | sed 's/^/  /'; fi
+  command -v psql >/dev/null && echo "DİKKAT: PostgreSQL var, bu araç onu yedeklemez."
+  command -v docker >/dev/null && echo "DİKKAT: Docker var. Kapsayıcı içindeki veriler ancak yolu SITELER'e eklenirse yedeklenir."
+  if [[ ! -s $ETC/rclone.conf ]] || evet "uloz.to bilgileri yeniden girilsin mi?"; then until uloz_ayar; do evet "Yeniden denensin mi?" || return 1; done; fi
+  echo; echo "== Telegram =="
+  if [[ -s $ETC/telegram.conf ]]; then echo "Zaten ayarlı. Değiştirmek için: backup-uloz telegram"; elif evet "Telegram bildirimi kurulsun mu?"; then until telegram; do evet "Yeniden denensin mi?" || break; done; fi
+  echo; echo "Sunucu saati: $(date '+%H:%M %Z')"
+  while :; do read -rp "Yedek her gece saat kaçta alınsın? (0-7) [3]: " saat; saat=${saat:-3}; [[ $saat =~ ^[0-7]$ ]] && break; done
+  cat >"$CRON" <<C
+# backup-uloz: gece yedegi, 5 dakikada bir uyari kontrolu, sabah ozeti
+SHELL=/bin/bash
+MAILTO=""
+$((RANDOM%50)) $saat * * * root /usr/local/sbin/backup-uloz simdi >/dev/null 2>&1
+*/5 * * * * root /usr/local/sbin/backup-uloz kontrol >/dev/null 2>&1
+0 9 * * * root /usr/local/sbin/backup-uloz ozet >/dev/null 2>&1
+C
+  chmod 644 "$CRON"
+  printf '%s\n' "$LOG {" '  monthly' '  rotate 6' '  compress' '  missingok' '  notifempty' '}' >/etc/logrotate.d/backup-uloz; chmod 644 /etc/logrotate.d/backup-uloz
+  echo "Kurulum tamam. Yedek her gece $saat:00-$saat:50 arasında alınacak."
+  if evet "İlk yedek şimdi başlasın mı? (arka planda çalışır)"; then setsid nohup "$0" simdi >/dev/null 2>&1 </dev/null & echo "Başladı. İzlemek için: backup-uloz durum"; fi
+}
+indir(){
+  local y=${1:-} h=${2:-} b; [[ -n $y && -n $h ]] || dur "Kullanım: backup-uloz indir <listedeki yol> <hedef klasör>"
+  b=${y##*/}; mkdir -p "$h"; RC copyto "sifreli:$y" "$h/$b" && RC copyto "sifreli:$y.sha256" "$h/$b.sha256" && (cd "$h" && sha256sum -c "$b.sha256") || dur "İndirilemedi veya dosya bozuk."
+  echo "Açmak için: tar -xf $h/$b"
+}
+yardim(){ cat <<Y
+backup-uloz $SURUM
+  ayarla            ilk kurulum ve ayar değişikliği
+  simdi             hemen yedek al
+  durum             son yedeğin sonucu
+  kapsam            neler yedekleniyor
+  liste             uloz.to'daki yedekler
+  indir <yol> <kl>  bir yedeği indirip doğrula
+  telegram          Telegram bildirimini kur
+  aktar             bu ayarı başka sunuculara taşımak için şifrele
+  deneme            Telegram'a deneme mesajı gönder
+  surum             sürüm
+Ayarlar: $ETC/ayar.conf   Kayıt: $LOG
+Y
+}
+K=${1:-yardim}; case $K in surum) echo "$SURUM"; exit 0 ;; yardim|-h|--help) yardim; exit 0 ;; esac
+[[ $EUID -eq 0 ]] || dur "sudo ile çalıştırın."
+mkdir -p "$ETC" "$VAR"
+[[ -r $ETC/ayar.conf ]] && . "$ETC/ayar.conf"; [[ -r $ETC/telegram.conf ]] && . "$ETC/telegram.conf"
+case $K in
+  ayarla|simdi|kontrol|ozet|telegram|aktar) "$K" ;;
+  durum) ozet_metni; echo; tail -5 "$LOG" 2>/dev/null ;;
+  kapsam) siteler; if (( ${#VERITABANLARI[@]} )); then mysql_bul && veritabanlari | sed 's/^/veritabanı\t/' || echo "MySQL okunamadı"; fi ;;
+  liste) RC lsl sifreli: | grep -v '\.sha256$' | awk '{s=$1; $1=$2=$3=""; sub(/^ +/,""); printf "%8.1f MB  %s\n", s/1048576, $0}' | sort -k3 ;;
+  indir) indir "${2:-}" "${3:-}" ;;
+  deneme) if mesaj "✅ Deneme mesajı."; then echo "Gönderildi."; else dur "Gönderilemedi. Önce: backup-uloz telegram"; fi ;;
+  *) yardim; exit 2 ;;
+esac
